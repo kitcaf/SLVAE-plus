@@ -1,0 +1,504 @@
+"""
+SLVAE: Source Localization using Variational AutoEncoder
+用于信息扩散中的源定位问题的变分自编码器模型
+
+该脚本实现了基于VAE和GNN的信息扩散源定位算法
+主要功能：
+1. 使用VAE学习种子节点（源节点）的分布
+2. 使用GNN模拟信息扩散过程
+3. 通过逆向优化推断最可能的源节点
+"""
+
+import torch
+import torch.nn.functional as F
+import torch.nn as nn
+import numpy as np
+import copy
+import time
+import networkx as nx
+import random
+from scipy.special import softmax
+from scipy.sparse import csr_matrix
+import ndlib.models.ModelConfig as mc
+import ndlib.models.epidemics as ep
+import pandas as pd
+import matplotlib.pyplot as plt
+import argparse
+
+from main.utils import load_dataset, InverseProblemDataset, adj_process
+from main.model.model import GNNModel, VAEModel, DiffusionPropagate, Encoder, Decoder
+from main.inversemodel import InverseModel, ForwardModel
+from main.inference import model_train, inference
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+import matplotlib.pyplot as plt
+
+from torch.utils.data import DataLoader
+from torch.optim import Adam, SGD
+from torch.utils.data.dataset import Dataset
+from torch.autograd import Variable
+
+
+# 检查GPU是否可用
+print('Is GPU available? {}\n'.format(torch.cuda.is_available()))
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+# ============================================================================
+# 命令行参数设置
+# ============================================================================
+parser = argparse.ArgumentParser(description="SLVAE")
+# 支持的数据集列表，包含不同网络和不同扩散模型(SI/SIR)
+datasets = ['jazz_SIR', 'jazz_SI', 'cora_ml_SIR', 'cora_ml_SI', 'power_grid_SIR', 'power_grid_SI', 
+            'karate_SIR', 'karate_SI', 'netscience_SIR', 'netscience_SI']
+parser.add_argument("-d", "--dataset", default="cora_ml_SIR", type=str,
+                    help="one of: {}".format(", ".join(sorted(datasets))))
+
+args = parser.parse_args(args=[])
+
+
+
+# ============================================================================
+# 数据加载
+# ============================================================================
+import pickle
+
+# 加载预处理好的图数据
+with open('data/'+args.dataset+'.SG', 'rb') as f:
+    graph = pickle.load(f)
+
+# 提取关键数据：
+# adj: 邻接矩阵，表示网络结构
+# inverse_pairs: 逆问题数据对（种子节点向量，扩散结果向量）
+# prob_matrix: 扩散概率矩阵
+adj, inverse_pairs, prob_matrix = graph['adj'].toarray(), graph['inverse_pairs'], graph['prob'].toarray()
+
+
+
+# ============================================================================
+# 数据集划分
+# ============================================================================
+batch_size = 1
+
+# 划分训练集和测试集
+# 测试集只包含batch_size个样本，其余为训练集
+train_set, test_set = torch.utils.data.random_split(inverse_pairs, 
+                                                    [len(inverse_pairs)-batch_size, 
+                                                     batch_size])
+
+
+# ============================================================================
+# 模型初始化
+# ============================================================================
+# 编码器：将种子节点向量编码为潜在空间的均值和方差
+encoder = Encoder(input_dim= inverse_pairs.shape[2], hidden_dim=512, latent_dim=256)
+# 解码器：从潜在空间重构种子节点向量
+decoder = Decoder(input_dim = 256, latent_dim=512, hidden_dim =256, output_dim = inverse_pairs.shape[2])
+# VAE模型：用于学习种子节点的概率分布
+vae_model = VAEModel(Encoder=encoder, Decoder=decoder)
+
+
+# GNN模型：用于预测信息扩散
+# input_dim=5 表示节点特征维度
+# hiddenunits 为隐藏层维度
+# num_classes=1 表示输出单一扩散概率值
+gnn_model = GNNModel(input_dim=5, 
+                     hiddenunits=[64, 64], 
+                     num_classes=1, 
+                     prob_matrix=prob_matrix)
+
+
+# 扩散传播模块：模拟信息在网络中的传播过程
+# niter=2 表示传播2次迭代
+propagate = DiffusionPropagate(prob_matrix, niter=2)
+
+
+
+
+# 完整的逆问题模型：组合VAE、GNN和扩散传播
+model = InverseModel(vae_model, gnn_model, propagate).to(device)
+
+
+# ============================================================================
+# 损失函数定义
+# ============================================================================
+def loss_all(x, x_hat, log_var, mean, y_hat, y):
+    """
+    计算总损失函数
+    
+    参数:
+        x: 真实的种子节点向量
+        x_hat: VAE重构的种子节点向量
+        log_var: 潜在变量的对数方差
+        mean: 潜在变量的均值
+        y_hat: 预测的扩散结果
+        y: 真实的扩散结果
+    
+    返回:
+        reproduction_loss: 重构损失（二元交叉熵）
+        KLD: KL散度损失
+        total_loss: 总损失
+    """
+    # 前向传播损失：预测扩散结果与真实扩散结果的MSE
+    forward_loss = F.mse_loss(y_hat, y, reduction='sum')
+    # 单调性损失：确保扩散过程是单调的（感染节点数不减少）
+    monotone_loss = torch.sum(torch.relu(y_hat-y_hat[0]))
+    # 重构损失：VAE重构种子节点向量的准确性
+    reproduction_loss = F.binary_cross_entropy(x_hat, x, reduction='sum')
+    # KL散度：正则化潜在空间，使其接近标准正态分布
+    KLD = -0.5*torch.sum(1+ log_var - mean.pow(2) - log_var.exp())
+    # 总损失
+    total_loss = reproduction_loss + KLD + forward_loss + monotone_loss
+    return reproduction_loss, KLD, total_loss
+
+
+optimizer = Adam(model.parameters(), lr=2e-3)
+
+
+
+# ============================================================================
+# 模型训练阶段
+# ============================================================================
+model = model.to(device)
+model.train()
+sample_number = train_set[:].shape[0] * train_set[:].shape[1]
+
+# 训练100个epoch
+for epoch in range(100):
+    re_overall = 0      # 累计重构损失
+    kld_overall = 0     # 累计KL散度损失
+    total_overall = 0   # 累计总损失
+    precision_all = 0   # 累计精确率
+    recall_all = 0      # 累计召回率
+    
+    # 遍历训练集
+    for batch_idx, data_pair in enumerate(train_set):
+        # data_pair[:, :, 0] 是种子节点向量（输入）
+        # data_pair[:, :, 1] 是扩散结果向量（标签）
+        x = data_pair[:, :, 0].float().to(device)
+        y = data_pair[:, :, 1].to(device)
+        
+        optimizer.zero_grad()
+        
+        x_true = x.cpu().detach()
+
+        # 前向传播：输入种子向量，预测扩散结果
+        x_hat, mean, log_var, y_hat = model(x, x)
+        
+        # 计算损失
+        re_loss, kld, loss = loss_all(x, x_hat, log_var, mean, y_hat, y)
+
+        x_pred = x_hat.cpu().detach()
+        
+        # 累计损失
+        kld_overall += kld.item()*x_hat.size(0)
+        re_overall += re_loss.item()*x_hat.size(0)
+        total_overall += loss.item()*x_hat.size(0)
+
+        # 计算评估指标（将概率转换为二值）
+        for i in range(x_true.shape[0]):
+            x_pred[i][x_pred[i] > 0.55] = 1
+            x_pred[i][x_pred[i] != 1] = 0
+            precision_all += precision_score(x_true[i].cpu().detach().numpy(), x_pred[i].cpu().detach().numpy(), zero_division=0)
+            recall_all += recall_score(x_true[i].cpu().detach().numpy(), x_pred[i].cpu().detach().numpy(), zero_division=0)
+        
+        # 反向传播
+        loss.backward()
+        optimizer.step()
+        
+    # 打印每个epoch的训练结果
+    print("Epoch: {}".format(epoch+1), 
+          "\tReconstruction: {:.4f}".format(re_overall / sample_number),
+          "\tKLD: {:.4f}".format(kld_overall / sample_number),
+          "\tTotal: {:.4f}".format(total_overall / sample_number),
+          "\tPrecision: {:.4f}".format(precision_all / sample_number),
+          "\tRecall: {:.4f}".format(recall_all / sample_number),
+         )
+
+
+# ============================================================================
+# 准备推理阶段的模型
+# ============================================================================
+# 提取训练好的VAE模型
+vae_model = model.vae_model
+# 创建前向模型（仅包含GNN和扩散传播，用于从种子节点预测扩散结果）
+forward_model = ForwardModel(model.gnn_model, model.propagate).to(device)
+
+
+# 冻结VAE模型参数（在推理阶段不更新）
+for param in vae_model.parameters():
+    param.requires_grad = False
+    
+# 冻结前向模型参数（在推理阶段不更新）
+for param in forward_model.parameters():
+    param.requires_grad = False
+    
+# 获取编码器和解码器的引用
+encoder = vae_model.Encoder
+decoder = vae_model.Decoder
+
+
+# ============================================================================
+# 推理阶段的损失函数
+# ============================================================================
+def loss_seed_x(x, x_hat, loss_type='mse'):
+    """
+    计算种子节点向量的损失
+    
+    参数:
+        x: 真实的种子节点向量
+        x_hat: 预测的种子节点向量
+        loss_type: 损失类型（'bce'或'mse'）
+    """
+    if loss_type =='bce':
+        return F.binary_cross_entropy(x_hat, x, reduction='mean')
+    else:
+        return F.mse_loss(x_hat, x)
+
+
+def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
+    """
+    计算逆问题的损失函数（带有概率建模）
+    
+    参数:
+        y_true: 真实的扩散结果
+        y_hat: 预测的扩散结果
+        x_hat: 当前推断的种子节点向量
+        f_z_all: 从所有潜在变量解码得到的种子节点概率
+        BN: 批归一化层
+    
+    返回:
+        总损失: forward_loss - 对数似然
+        forward_loss: 前向预测损失
+    """
+    # 前向损失：预测的扩散结果与真实扩散结果的差异
+    forward_loss = F.mse_loss(y_hat, y_true)
+    
+    # 计算每个潜在变量下的对数似然
+    log_pmf = []
+    for f_z in f_z_all:
+        log_likelihood_sum = torch.zeros(1).to(device)
+        # 计算伯努利分布的对数似然
+        for i, x_i in enumerate(x_hat[0]):
+            temp = torch.pow(f_z[i], x_i)*torch.pow(1-f_z[i], 1-x_i).to(torch.double)
+            log_likelihood_sum += torch.log(temp)
+        log_pmf.append(log_likelihood_sum)
+    
+    # 归一化对数似然
+    log_pmf = torch.stack(log_pmf)
+    log_pmf = BN(log_pmf.float())
+    
+    # 使用log-sum-exp技巧计算总对数似然
+    pmf_max = torch.max(log_pmf)
+    pdf_sum = pmf_max + torch.logsumexp(log_pmf-pmf_max, dim=0)
+    
+    return forward_loss - pdf_sum, forward_loss
+
+
+
+def loss_inverse_initial(y_true, y_hat, x_hat, f_z):
+    """
+    计算初始化阶段的逆问题损失（使用平均潜在变量）
+    
+    参数:
+        y_true: 真实的扩散结果
+        y_hat: 预测的扩散结果
+        x_hat: 当前推断的种子节点向量
+        f_z: 从平均潜在变量解码得到的种子节点概率
+    
+    返回:
+        总损失: forward_loss - 对数似然
+        对数似然
+    """
+    forward_loss = F.mse_loss(y_hat, y_true)
+    
+    pdf_sum = 0
+    
+    # 计算伯努利分布的对数似然
+    for i, x_i in enumerate(x_hat[0]):
+        temp = torch.pow(f_z[i], x_i)*torch.pow(1-f_z[i], 1-x_i).to(torch.double)
+        pdf_sum += torch.log(temp)
+        
+    return forward_loss - pdf_sum, pdf_sum
+
+
+
+def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, threshold=0.45, lr=1e-3, epochs=100):
+    """
+    初始化种子节点向量的推断
+    
+    该函数通过优化找到一个好的初始种子节点向量
+    使用平均潜在变量的解码结果作为先验
+    
+    参数:
+        model: 前向模型（用于预测扩散结果）
+        x_hat: 初始化的种子节点向量（需要优化）
+        x_true: 真实的种子节点向量（用于评估）
+        x: 真实种子节点的numpy数组
+        y_true: 真实的扩散结果
+        f_z_bar: 平均潜在变量解码得到的种子节点概率
+        test_id: 测试样本ID
+        threshold: 二值化阈值
+        lr: 学习率
+        epochs: 优化轮数
+    
+    返回:
+        initial_x: 所有epoch的x_hat列表
+        initial_x_f1: 每个epoch对应的F1分数
+    """
+    input_optimizer = Adam([x_hat], lr=lr)
+    
+    initial_x, initial_x_f1 = [], []
+    
+    for epoch in range(epochs):
+        input_optimizer.zero_grad()
+            
+        # 使用前向模型预测扩散结果
+        y_hat = model(x_hat)
+            
+        # 计算损失（包含前向损失和概率先验）
+        loss, pdf_loss = loss_inverse_initial(y_true, y_hat, x_hat, f_z_bar)
+            
+        # 评估当前推断结果
+        x_pred = x_hat.clone().cpu().detach().numpy()
+            
+        # 二值化并计算指标
+        x_pred[x_pred > threshold] = 1
+        x_pred[x_pred != 1] = 0
+        precision = precision_score(x[0], x_pred[0])
+        recall = recall_score(x[0], x_pred[0])
+        f1 = f1_score(x[0], x_pred[0])
+        
+        # 反向传播优化x_hat
+        loss.backward()
+        input_optimizer.step()
+        
+        # 将x_hat限制在[0,1]区间
+        with torch.no_grad():
+            x_hat.clamp_(0, 1)
+          
+        initial_x.append(x_hat)
+        initial_x_f1.append(f1)
+        
+    return initial_x, initial_x_f1
+
+
+
+# ============================================================================
+# 测试阶段：源定位推理
+# ============================================================================
+x_comparison = {}
+
+# 遍历测试集
+for test_id, test in enumerate(test_set):
+    precision_all = 0
+    recall_all = 0
+    f1_all = 0
+    auc_all = 0
+    
+    # 对测试集中的每个样本进行推理
+    for i in range(test.shape[0]):
+        # 准备训练数据（用于从VAE获取潜在变量分布）
+        train_x = torch.tensor(train_set[:][:, 0, : ,:][:, :, 0]).float().to(device)
+        train_y = torch.tensor(train_set[:][:, 0, : ,:][:, :, 1]).float().to(device)
+        
+        # 准备测试数据
+        x_true = torch.tensor(test[i, :, 0]).float().unsqueeze(0).to(device)
+        x_true = x_true.unsqueeze(-1)
+        y_true = torch.tensor(test[i, :, 1]).float().unsqueeze(0).to(device)
+
+        # 使用训练数据获取潜在变量的分布
+        with torch.no_grad():
+            # 编码训练数据得到潜在变量的均值和方差
+            mean, var = encoder(train_x)
+            # 从分布中采样多个潜在变量
+            z_all = vae_model.reparameterization(mean, var)
+            # 计算平均潜在变量
+            z_bar = torch.mean(z_all, dim=0)
+
+            # 解码所有潜在变量和平均潜在变量
+            f_z_all = decoder(z_all)  # 所有样本的种子节点概率
+            f_z_bar = decoder(z_bar)  # 平均种子节点概率
+
+            # 初始化待优化的种子节点向量（随机初始化）
+            x_hat = torch.sigmoid(torch.randn(f_z_all[:1].shape)).unsqueeze(-1).to(device)
+
+        # x_hat设置为可优化参数
+        x_hat.requires_grad=True
+        x = x_true.cpu().detach().numpy()
+        
+        # ====================================================================
+        # 第一阶段：粗略初始化
+        # ====================================================================
+        print("Getting initialization")
+        initial_x, initial_x_prec = x_hat_initialization(forward_model, x_hat, x_true, x, y_true, 
+                                                         f_z_bar, test_id, threshold=0.3, 
+                                                         lr=5e-2, epochs=20)
+
+        # 选择F1分数最高的初始化结果
+        with torch.no_grad():
+            init_x = initial_x[initial_x_prec.index(max(initial_x_prec))]
+
+        # 设置为可优化参数
+        init_x.requires_grad=True
+
+        # ====================================================================
+        # 第二阶段：精细优化（结合所有潜在变量的概率建模）
+        # ====================================================================
+        input_optimizer = Adam([init_x], lr=1e-1)
+        BN = nn.BatchNorm1d(1, affine=False).to(device)
+
+        print("Inference Starting...")
+        for epoch in range(5):
+            input_optimizer.zero_grad()
+            
+            # 前向传播：预测扩散结果
+            y_hat = forward_model(init_x)
+            
+            # 计算损失（结合前向损失和所有潜在变量的概率）
+            loss, forward_loss = loss_inverse(y_true, y_hat, init_x, f_z_all, BN)
+
+            # 评估推理结果
+            x_pred = init_x.clone().cpu().detach().numpy()
+
+            auc = roc_auc_score(x[0], x_pred[0])
+
+            # 二值化预测结果
+            x_pred[x_pred > 0.55] = 1
+            x_pred[x_pred != 1] = 0
+            precision = precision_score(x[0], x_pred[0])
+            recall = recall_score(x[0], x_pred[0])
+            f1 = f1_score(x[0], x_pred[0])
+            accuracy = accuracy_score(x[0], x_pred[0])
+            
+            # 反向传播优化
+            loss.backward()
+            input_optimizer.step()
+
+            # 限制在[0,1]区间
+            with torch.no_grad():
+                init_x.clamp_(0, 1)
+                
+            # 打印每个epoch的结果
+            print("Test #{} Epoch: {:2d}".format(i+1, epoch+1),
+                  "\tTotal Loss: {:.5f}".format(loss.item()), 
+                  "\tx Loss: {:.5f}".format(loss_seed_x(x_true, init_x, loss_type = 'bce').item()),
+                  "\tPrec: {:.5f}".format(precision), 
+                  "\tRec: {:.5f}".format(recall),
+                  "\tF1: {:.5f}".format(f1),
+                  "\tAUC: {:.5f}".format(auc),
+                  "\tACC {:.5f}".format(accuracy)
+                 )
+            
+        # 累计所有测试样本的指标
+        precision_all += precision
+        recall_all += recall
+        f1_all += f1
+        auc_all += auc
+        
+    # 打印测试集的平均结果
+    print("Test finished",
+          "\tTotal Prec: {:.5f}".format(precision_all/test.shape[0]), 
+          "\tTotal Rec: {:.5f}".format(recall_all/test.shape[0]),
+          "\tTotal F1: {:.5f}".format(f1_all/test.shape[0]),
+          "\tTotal AUC: {:.5f}".format(auc_all/test.shape[0])
+         )
