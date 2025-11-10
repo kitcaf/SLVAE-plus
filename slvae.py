@@ -3,10 +3,17 @@ SLVAE: Source Localization using Variational AutoEncoder
 用于信息扩散中的源定位问题的变分自编码器模型
 
 该脚本实现了基于VAE和GNN的信息扩散源定位算法
-主要功能：
-1. 使用VAE学习种子节点（源节点）的分布
-2. 使用GNN模拟信息扩散过程
+训练了两个独立的模型：
+1. VAE模型：学习种子节点的分布 P(x)
+2. GNN+扩散模型：学习 Forward: x → y (正向扩散)
 3. 通过逆向优化推断最可能的源节点
+
+推理阶段：
+输入：新的扩散结果 y_test
+没有现成的逆向模型！
+需要用优化方法求解：
+  找到 x*，使得 Forward(x*) ≈ y_test
+  且 x* 符合 VAE 学到的先验分布
 """
 
 import torch
@@ -37,11 +44,10 @@ from torch.optim import Adam, SGD
 from torch.utils.data.dataset import Dataset
 from torch.autograd import Variable
 
-
-# 检查GPU是否可用
-print('Is GPU available? {}\n'.format(torch.cuda.is_available()))
-device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-
+# 指定使用第2块GPU (索引为1，因为从0开始)
+gpu_id = 1
+device = torch.device(f'cuda:{gpu_id}')
+print(f'\n使用 GPU {gpu_id}: {torch.cuda.get_device_name(gpu_id)}\n')
 
 # ============================================================================
 # 命令行参数设置
