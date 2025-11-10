@@ -1,3 +1,7 @@
 # .gitignore
-data/
+data/*SG
+data/android
+data/christianity
+data/douban
+data/twitter
 main/__pycache__
