@@ -55,8 +55,8 @@ print(f'\n使用 GPU {gpu_id}: {torch.cuda.get_device_name(gpu_id)}\n')
 parser = argparse.ArgumentParser(description="SLVAE")
 # 支持的数据集列表，包含不同网络和不同扩散模型(SI/SIR)
 datasets = ['jazz_SIR', 'jazz_SI', 'cora_ml_SIR', 'cora_ml_SI', 'power_grid_SIR', 'power_grid_SI', 
-            'karate_SIR', 'karate_SI', 'netscience_SIR', 'netscience_SI']
-parser.add_argument("-d", "--dataset", default="cora_ml_SIR", type=str,
+            'karate_SIR', 'karate_SI', 'netscience_SIR', 'netscience_SI', "android"]
+parser.add_argument("-d", "--dataset", default="android", type=str,
                     help="one of: {}".format(", ".join(sorted(datasets))))
 
 args = parser.parse_args(args=[])
