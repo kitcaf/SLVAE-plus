@@ -44,6 +44,8 @@ from torch.optim import Adam, SGD
 from torch.utils.data.dataset import Dataset
 from torch.autograd import Variable
 
+from metrics_utils import compute_all_metrics
+
 # 指定使用第2块GPU (索引为1，因为从0开始)
 gpu_id = 1
 device = torch.device(f'cuda:{gpu_id}')
@@ -175,6 +177,9 @@ for epoch in range(100):
     total_overall = 0   # 累计总损失
     precision_all = 0   # 累计精确率
     recall_all = 0      # 累计召回率
+    map_all = 0         # 累计MAP
+    p_at_k_all = 0      # 累计P@K
+    aed_all = 0         # 累计AED
     
     # 遍历训练集
     for batch_idx, data_pair in enumerate(train_set):
@@ -202,10 +207,21 @@ for epoch in range(100):
 
         # 计算评估指标（将概率转换为二值）
         for i in range(x_true.shape[0]):
-            x_pred[i][x_pred[i] > 0.55] = 1
-            x_pred[i][x_pred[i] != 1] = 0
-            precision_all += precision_score(x_true[i].cpu().detach().numpy(), x_pred[i].cpu().detach().numpy(), zero_division=0)
-            recall_all += recall_score(x_true[i].cpu().detach().numpy(), x_pred[i].cpu().detach().numpy(), zero_division=0)
+            x_pred_binary = x_pred[i].clone()
+            x_pred_binary[x_pred_binary > 0.55] = 1
+            x_pred_binary[x_pred_binary != 1] = 0
+            precision_all += precision_score(x_true[i].cpu().detach().numpy(), x_pred_binary.cpu().detach().numpy(), zero_division=0)
+            recall_all += recall_score(x_true[i].cpu().detach().numpy(), x_pred_binary.cpu().detach().numpy(), zero_division=0)
+            
+            # 计算三个新的指标（基于概率）
+            metrics = compute_all_metrics(
+                x_pred[i].cpu().detach().numpy(),
+                x_true[i].cpu().detach().numpy(),
+                adj
+            )
+            map_all += metrics['MAP']
+            p_at_k_all += metrics['P@K']
+            aed_all += metrics['AED']
         
         # 反向传播
         loss.backward()
@@ -218,6 +234,9 @@ for epoch in range(100):
           "\tTotal: {:.4f}".format(total_overall / sample_number),
           "\tPrecision: {:.4f}".format(precision_all / sample_number),
           "\tRecall: {:.4f}".format(recall_all / sample_number),
+          "\tMAP: {:.4f}".format(map_all / sample_number),
+          "\tP@K: {:.4f}".format(p_at_k_all / sample_number),
+          "\tAED: {:.4f}".format(aed_all / sample_number),
          )
 
 
@@ -400,6 +419,9 @@ for test_id, test in enumerate(test_set):
     recall_all = 0
     f1_all = 0
     auc_all = 0
+    map_all = 0       # 添加MAP累计
+    p_at_k_all = 0    # 添加P@K累计
+    aed_all = 0       # 添加AED累计
     
     # 对测试集中的每个样本进行推理
     for i in range(test.shape[0]):
@@ -469,12 +491,19 @@ for test_id, test in enumerate(test_set):
             auc = roc_auc_score(x[0], x_pred[0])
 
             # 二值化预测结果
-            x_pred[x_pred > 0.55] = 1
-            x_pred[x_pred != 1] = 0
-            precision = precision_score(x[0], x_pred[0])
-            recall = recall_score(x[0], x_pred[0])
-            f1 = f1_score(x[0], x_pred[0])
-            accuracy = accuracy_score(x[0], x_pred[0])
+            x_pred_binary = x_pred.copy()
+            x_pred_binary[x_pred_binary > 0.55] = 1
+            x_pred_binary[x_pred_binary != 1] = 0
+            precision = precision_score(x[0], x_pred_binary[0])
+            recall = recall_score(x[0], x_pred_binary[0])
+            f1 = f1_score(x[0], x_pred_binary[0])
+            accuracy = accuracy_score(x[0], x_pred_binary[0])
+            
+            # 计算三个新的指标（基于概率）
+            metrics = compute_all_metrics(x_pred[0], x[0], adj)
+            map_score = metrics['MAP']
+            p_at_k = metrics['P@K']
+            aed_score = metrics['AED']
             
             # 反向传播优化
             loss.backward()
@@ -492,7 +521,10 @@ for test_id, test in enumerate(test_set):
                   "\tRec: {:.5f}".format(recall),
                   "\tF1: {:.5f}".format(f1),
                   "\tAUC: {:.5f}".format(auc),
-                  "\tACC {:.5f}".format(accuracy)
+                  "\tACC: {:.5f}".format(accuracy),
+                  "\tMAP: {:.5f}".format(map_score),
+                  "\tP@K: {:.5f}".format(p_at_k),
+                  "\tAED: {:.5f}".format(aed_score),
                  )
             
         # 累计所有测试样本的指标
@@ -500,11 +532,17 @@ for test_id, test in enumerate(test_set):
         recall_all += recall
         f1_all += f1
         auc_all += auc
+        map_all += map_score
+        p_at_k_all += p_at_k
+        aed_all += aed_score
         
     # 打印测试集的平均结果
     print("Test finished",
           "\tTotal Prec: {:.5f}".format(precision_all/test.shape[0]), 
           "\tTotal Rec: {:.5f}".format(recall_all/test.shape[0]),
           "\tTotal F1: {:.5f}".format(f1_all/test.shape[0]),
-          "\tTotal AUC: {:.5f}".format(auc_all/test.shape[0])
+          "\tTotal AUC: {:.5f}".format(auc_all/test.shape[0]),
+          "\tTotal MAP: {:.5f}".format(map_all/test.shape[0]),
+          "\tTotal P@K: {:.5f}".format(p_at_k_all/test.shape[0]),
+          "\tTotal AED: {:.5f}".format(aed_all/test.shape[0]),
          )
