@@ -167,11 +167,15 @@ optimizer = Adam(model.parameters(), lr=2e-3)
 
 
 # ============================================================================
-# 模型训练阶段
+# 模型训练阶段 - 使用 DataLoader 进行批处理
 # ============================================================================
 model = model.to(device)
 model.train()
-sample_number = train_set[:].shape[0] * train_set[:].shape[1]
+
+# 创建 DataLoader 进行真正的批处理
+train_batch_size = 32  # 可根据GPU内存调整
+train_loader = DataLoader(train_set, batch_size=train_batch_size, shuffle=True, drop_last=False)
+sample_number = len(train_set)
 
 # 训练100个epoch
 for epoch in range(100):
@@ -180,64 +184,40 @@ for epoch in range(100):
     total_overall = 0   # 累计总损失
     precision_all = 0   # 累计精确率
     recall_all = 0      # 累计召回率
-    map_all = 0         # 累计MAP
-    p_at_k_all = 0      # 累计P@K
-    aed_all = 0         # 累计AED
     
-    # 遍历训练集
-    for batch_idx, data_pair in enumerate(train_set):
-        # data_pair[:, :, 0] 是种子节点向量（输入）
-        # data_pair[:, :, 1] 是扩散结果向量（标签）
-        x = data_pair[:, :, 0].float().to(device)
-        y = data_pair[:, :, 1].to(device)
+    # 遍历训练集（批处理）
+    for batch_idx, data_pair in enumerate(train_loader):
+        # data_pair shape: [batch_size, 1, N, 2]
+        # data_pair[:, :, :, 0] 是种子节点向量（输入）
+        # data_pair[:, :, :, 1] 是扩散结果向量（标签）
+        x = data_pair[:, 0, :, 0].float().to(device)  # [batch_size, N]
+        y = data_pair[:, 0, :, 1].float().to(device)  # [batch_size, N]
         
         optimizer.zero_grad()
-        
-        x_true = x.cpu().detach()
 
         # 前向传播：输入种子向量，预测扩散结果
         x_hat, mean, log_var, y_hat = model(x, x)
         
         # 计算损失
         re_loss, kld, loss = loss_all(x, x_hat, log_var, mean, y_hat, y)
-
-        x_pred = x_hat.cpu().detach()
         
         # 累计损失
-        kld_overall += kld.item()*x_hat.size(0)
-        re_overall += re_loss.item()*x_hat.size(0)
-        total_overall += loss.item()*x_hat.size(0)
+        batch_size_actual = x.size(0)
+        kld_overall += kld.item()
+        re_overall += re_loss.item()
+        total_overall += loss.item()
 
-        # 计算评估指标（概率与二值）
-        for i in range(x_true.shape[0]):
-            x_true_np = x_true[i].cpu().detach().numpy().squeeze()
-            x_pred_np = x_pred[i].cpu().detach().numpy().squeeze()
-            y_infected_np = y[i].cpu().detach().numpy().squeeze()
-
-            x_pred_binary = x_pred_np.copy()
-            x_pred_binary[x_pred_binary > 0.55] = 1
-            x_pred_binary[x_pred_binary != 1] = 0
-
-            precision_all += precision_score(x_true_np, x_pred_binary, zero_division=0)
-            recall_all += recall_score(x_true_np, x_pred_binary, zero_division=0)
+        # 计算评估指标（向量化处理批次）
+        with torch.no_grad():
+            x_true_np = x.cpu().numpy()  # [batch_size, N]
+            x_pred_np = x_hat.cpu().numpy()  # [batch_size, N]
             
-            # 计算三个新的指标（基于概率）
-            # MAP: 在感染节点数量范围内计算
-            # P@K和AED: 在真实源点数范围内计算
-            num_sources = int(np.sum(x_true_np))
-            num_infected = int(np.sum(y_infected_np))  # 感染节点数量
-            metrics = compute_all_metrics(
-                x_pred_np,
-                x_true_np,
-                map_top_k=num_infected,
-                pk_top_k=num_sources,
-                aed_top_k=num_sources,
-                dist_matrix=dist_matrix,
-                adj_matrix=adj
-            )
-            map_all += metrics['MAP']
-            p_at_k_all += metrics['P@K']
-            aed_all += metrics['AED']
+            x_pred_binary = (x_pred_np > 0.55).astype(np.float32)
+            
+            # 批量计算 precision 和 recall
+            for i in range(batch_size_actual):
+                precision_all += precision_score(x_true_np[i], x_pred_binary[i], zero_division=0)
+                recall_all += recall_score(x_true_np[i], x_pred_binary[i], zero_division=0)
         
         # 反向传播
         loss.backward()
@@ -250,9 +230,6 @@ for epoch in range(100):
           "\tTotal: {:.4f}".format(total_overall / sample_number),
           "\tPrecision: {:.4f}".format(precision_all / sample_number),
           "\tRecall: {:.4f}".format(recall_all / sample_number),
-          "\tMAP: {:.4f}".format(map_all / sample_number),
-          "\tP@K: {:.4f}".format(p_at_k_all / sample_number),
-          "\tAED: {:.4f}".format(aed_all / sample_number),
          )
 
 
@@ -298,13 +275,13 @@ def loss_seed_x(x, x_hat, loss_type='mse'):
 
 def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
     """
-    计算逆问题的损失函数（带有概率建模）
+    计算逆问题的损失函数（带有概率建模）- 向量化版本
     
     参数:
         y_true: 真实的扩散结果
         y_hat: 预测的扩散结果
         x_hat: 当前推断的种子节点向量
-        f_z_all: 从所有潜在变量解码得到的种子节点概率
+        f_z_all: 从所有潜在变量解码得到的种子节点概率 [num_samples, N]
         BN: 批归一化层
     
     返回:
@@ -314,23 +291,20 @@ def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
     # 前向损失：预测的扩散结果与真实扩散结果的差异
     forward_loss = F.mse_loss(y_hat, y_true)
     
-    # 计算每个潜在变量下的对数似然
-    log_pmf = []
-    for f_z in f_z_all:
-        log_likelihood_sum = torch.zeros(1).to(device)
-        # 计算伯努利分布的对数似然
-        for i, x_i in enumerate(x_hat[0]):
-            temp = torch.pow(f_z[i], x_i)*torch.pow(1-f_z[i], 1-x_i).to(torch.double)
-            log_likelihood_sum += torch.log(temp)
-        log_pmf.append(log_likelihood_sum)
+    # 向量化计算所有样本的对数似然
+    x_i = x_hat[0].squeeze()  # [N]
+    # f_z_all: [num_samples, N]
+    # 计算伯努利分布的对数似然（向量化）
+    eps = 1e-8  # 防止log(0)
+    log_likelihood = x_i * torch.log(f_z_all + eps) + (1 - x_i) * torch.log(1 - f_z_all + eps)
+    log_pmf = log_likelihood.sum(dim=1, keepdim=True)  # [num_samples, 1]
     
     # 归一化对数似然
-    log_pmf = torch.stack(log_pmf)
     log_pmf = BN(log_pmf.float())
     
     # 使用log-sum-exp技巧计算总对数似然
     pmf_max = torch.max(log_pmf)
-    pdf_sum = pmf_max + torch.logsumexp(log_pmf-pmf_max, dim=0)
+    pdf_sum = pmf_max + torch.logsumexp(log_pmf - pmf_max, dim=0)
     
     return forward_loss - pdf_sum, forward_loss
 
@@ -338,13 +312,13 @@ def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
 
 def loss_inverse_initial(y_true, y_hat, x_hat, f_z):
     """
-    计算初始化阶段的逆问题损失（使用平均潜在变量）
+    计算初始化阶段的逆问题损失（使用平均潜在变量）- 向量化版本
     
     参数:
         y_true: 真实的扩散结果
         y_hat: 预测的扩散结果
         x_hat: 当前推断的种子节点向量
-        f_z: 从平均潜在变量解码得到的种子节点概率
+        f_z: 从平均潜在变量解码得到的种子节点概率 [N]
     
     返回:
         总损失: forward_loss - 对数似然
@@ -352,13 +326,12 @@ def loss_inverse_initial(y_true, y_hat, x_hat, f_z):
     """
     forward_loss = F.mse_loss(y_hat, y_true)
     
-    pdf_sum = 0
+    # 向量化计算伯努利分布的对数似然
+    x_i = x_hat[0].squeeze()  # [N]
+    eps = 1e-8  # 防止log(0)
+    log_likelihood = x_i * torch.log(f_z + eps) + (1 - x_i) * torch.log(1 - f_z + eps)
+    pdf_sum = log_likelihood.sum()
     
-    # 计算伯努利分布的对数似然
-    for i, x_i in enumerate(x_hat[0]):
-        temp = torch.pow(f_z[i], x_i)*torch.pow(1-f_z[i], 1-x_i).to(torch.double)
-        pdf_sum += torch.log(temp)
-        
     return forward_loss - pdf_sum, pdf_sum
 
 

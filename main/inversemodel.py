@@ -57,8 +57,8 @@ class InverseModel(nn.Module):
             predictions: 预测的扩散结果
         """
         device = next(self.gnn_model.parameters()).device
-        # 找出种子节点的索引（值为1的节点）
-        seed_idx = torch.LongTensor(np.argwhere(seed_vec.cpu().detach().numpy() == 1)).to(device)
+        # 找出种子节点的索引（值为1的节点）- 向量化版本，避免numpy转换
+        seed_idx = (seed_vec == 1).nonzero(as_tuple=False).to(device)
         
         # VAE重构种子节点
         seed_hat, mean, log_var = self.vae_model(input_pair)
