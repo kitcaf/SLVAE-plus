@@ -44,7 +44,7 @@ from torch.optim import Adam, SGD
 from torch.utils.data.dataset import Dataset
 from torch.autograd import Variable
 
-from metrics_utils import compute_all_metrics
+from metrics_utils import compute_all_metrics, precompute_shortest_paths
 
 # 指定使用第2块GPU (索引为1，因为从0开始)
 gpu_id = 1
@@ -79,6 +79,9 @@ with open('data/'+args.dataset+'.SG', 'rb') as f:
 # inverse_pairs: 逆问题数据对（种子节点向量，扩散结果向量）
 # prob_matrix: 扩散概率矩阵
 adj, inverse_pairs, prob_matrix = graph['adj'].toarray(), graph['inverse_pairs'], graph['prob'].toarray()
+
+# 预计算最短路径矩阵用于 AED（加速）
+dist_matrix = precompute_shortest_paths(adj)
 
 
 
@@ -205,19 +208,28 @@ for epoch in range(100):
         re_overall += re_loss.item()*x_hat.size(0)
         total_overall += loss.item()*x_hat.size(0)
 
-        # 计算评估指标（将概率转换为二值）
+        # 计算评估指标（概率与二值）
         for i in range(x_true.shape[0]):
-            x_pred_binary = x_pred[i].clone()
+            x_true_np = x_true[i].cpu().detach().numpy().squeeze()
+            x_pred_np = x_pred[i].cpu().detach().numpy().squeeze()
+
+            x_pred_binary = x_pred_np.copy()
             x_pred_binary[x_pred_binary > 0.55] = 1
             x_pred_binary[x_pred_binary != 1] = 0
-            precision_all += precision_score(x_true[i].cpu().detach().numpy(), x_pred_binary.cpu().detach().numpy(), zero_division=0)
-            recall_all += recall_score(x_true[i].cpu().detach().numpy(), x_pred_binary.cpu().detach().numpy(), zero_division=0)
+
+            precision_all += precision_score(x_true_np, x_pred_binary, zero_division=0)
+            recall_all += recall_score(x_true_np, x_pred_binary, zero_division=0)
             
-            # 计算三个新的指标（基于概率）
+            # 计算三个新的指标（基于概率，按真实源点数截断）
+            num_sources = int(np.sum(x_true_np))
             metrics = compute_all_metrics(
-                x_pred[i].cpu().detach().numpy(),
-                x_true[i].cpu().detach().numpy(),
-                adj
+                x_pred_np,
+                x_true_np,
+                map_top_k=num_sources,
+                pk_top_k=num_sources,
+                aed_top_k=num_sources,
+                dist_matrix=dist_matrix,
+                adj_matrix=adj
             )
             map_all += metrics['MAP']
             p_at_k_all += metrics['P@K']
@@ -426,13 +438,13 @@ for test_id, test in enumerate(test_set):
     # 对测试集中的每个样本进行推理
     for i in range(test.shape[0]):
         # 准备训练数据（用于从VAE获取潜在变量分布）
-        train_x = torch.tensor(train_set[:][:, 0, : ,:][:, :, 0]).float().to(device)
-        train_y = torch.tensor(train_set[:][:, 0, : ,:][:, :, 1]).float().to(device)
+        train_x = train_set[:][:, 0, : ,:][:, :, 0].clone().detach().float().to(device)
+        train_y = train_set[:][:, 0, : ,:][:, :, 1].clone().detach().float().to(device)
         
         # 准备测试数据
-        x_true = torch.tensor(test[i, :, 0]).float().unsqueeze(0).to(device)
+        x_true = test[i, :, 0].clone().detach().float().unsqueeze(0).to(device)
         x_true = x_true.unsqueeze(-1)
-        y_true = torch.tensor(test[i, :, 1]).float().unsqueeze(0).to(device)
+        y_true = test[i, :, 1].clone().detach().float().unsqueeze(0).to(device)
 
         # 使用训练数据获取潜在变量的分布
         with torch.no_grad():
@@ -488,19 +500,31 @@ for test_id, test in enumerate(test_set):
             # 评估推理结果
             x_pred = init_x.clone().cpu().detach().numpy()
 
-            auc = roc_auc_score(x[0], x_pred[0])
+            y_true_binary = x[0].squeeze()
+            y_pred_prob = x_pred[0].squeeze()
+
+            auc = roc_auc_score(y_true_binary, y_pred_prob)
 
             # 二值化预测结果
-            x_pred_binary = x_pred.copy()
+            x_pred_binary = y_pred_prob.copy()
             x_pred_binary[x_pred_binary > 0.55] = 1
             x_pred_binary[x_pred_binary != 1] = 0
-            precision = precision_score(x[0], x_pred_binary[0])
-            recall = recall_score(x[0], x_pred_binary[0])
-            f1 = f1_score(x[0], x_pred_binary[0])
-            accuracy = accuracy_score(x[0], x_pred_binary[0])
+            precision = precision_score(y_true_binary, x_pred_binary)
+            recall = recall_score(y_true_binary, x_pred_binary)
+            f1 = f1_score(y_true_binary, x_pred_binary)
+            accuracy = accuracy_score(y_true_binary, x_pred_binary)
             
-            # 计算三个新的指标（基于概率）
-            metrics = compute_all_metrics(x_pred[0], x[0], adj)
+            # 计算三个新的指标（基于概率，截断长度取真实源点数）
+            num_sources = int(np.sum(y_true_binary))
+            metrics = compute_all_metrics(
+                y_pred_prob,
+                y_true_binary,
+                map_top_k=num_sources,
+                pk_top_k=num_sources,
+                aed_top_k=num_sources,
+                dist_matrix=dist_matrix,
+                adj_matrix=adj
+            )
             map_score = metrics['MAP']
             p_at_k = metrics['P@K']
             aed_score = metrics['AED']
