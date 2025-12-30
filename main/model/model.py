@@ -482,7 +482,7 @@ class DiffusionPropagate(nn.Module):
     
     def forward(self, preds, seed_idx):
         """
-        前向传播: 模拟扩散过程
+        前向传播: 模拟扩散过程 - 优化版本
         
         参数:
             preds: 节点的初始扩散概率 [batch_size, 节点数, 1]
@@ -491,28 +491,32 @@ class DiffusionPropagate(nn.Module):
         返回:
             prop_preds: 扩散后的节点感染概率 [batch_size, 节点数]
         """
-        # import ipdb; ipdb.set_trace()
-        # prop_preds = torch.ones((preds.shape[0], preds.shape[1])).to(device)
         device = preds.device
+        batch_size = preds.shape[0]
+        n_nodes = preds.shape[1]
         
-        # 对每个样本进行扩散模拟
-        for i in range(preds.shape[0]):
-            prop_pred = preds[i]
+        # 初始化结果张量
+        prop_preds = preds.squeeze(-1)  # [batch_size, n_nodes]
+        
+        # 对每个样本进行扩散模拟（逐样本处理避免显存溢出）
+        for i in range(batch_size):
+            prop_pred = preds[i].squeeze(-1)  # [n_nodes]
+            
             # 迭代扩散niter次
             for j in range(self.niter):
-                # 计算每条边的传播失败概率: 1 - p_edge * p_source
+                # 计算每条边的传播概率: p_edge * p_source
+                # 使用广播避免创建大矩阵
                 # P2[i,j] = prob_matrix[i,j] * prop_pred[i]
-                P2 = self.prob_matrix.T * prop_pred.view((1, -1)).expand(self.prob_matrix.shape)
-                # 计算每条边不传播的概率
-                P3 = torch.ones(self.prob_matrix.shape).to(device) - P2
+                P2 = self.prob_matrix.T * prop_pred.unsqueeze(0)  # [n_nodes, n_nodes]
+                
+                # 计算每条边不传播的概率: 1 - p_edge * p_source
+                # 直接计算，避免创建全1矩阵
+                P3 = 1.0 - P2
+                
                 # 计算每个节点被感染的概率: 1 - prod(1 - p_edge)
-                prop_pred = torch.ones((self.prob_matrix.shape[0], )).to(device) - torch.prod(P3, dim=1)
-                # prop_pred[seed_idx[seed_idx[:,0] == i][:, 1]] = 1
-                prop_pred = prop_pred.unsqueeze(0)
-            # 拼接所有样本的结果
-            if i == 0:
-                prop_preds = prop_pred
-            else:
-                prop_preds = torch.cat((prop_preds, prop_pred), 0)
+                prop_pred = 1.0 - torch.prod(P3, dim=1)  # [n_nodes]
+            
+            # 更新结果
+            prop_preds[i] = prop_pred
                 
         return prop_preds

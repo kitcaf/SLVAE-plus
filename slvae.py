@@ -47,7 +47,7 @@ from torch.autograd import Variable
 from metrics_utils import compute_all_metrics, precompute_shortest_paths
 
 # 指定使用第2块GPU (索引为1，因为从0开始)
-gpu_id = 1
+gpu_id = 0
 device = torch.device(f'cuda:{gpu_id}')
 print(f'\n使用 GPU {gpu_id}: {torch.cuda.get_device_name(gpu_id)}\n')
 
@@ -173,7 +173,18 @@ model = model.to(device)
 model.train()
 
 # 创建 DataLoader 进行真正的批处理
-train_batch_size = 32  # 可根据GPU内存调整
+# 对于大图（10000节点），使用较小的batch_size避免显存溢出
+n_nodes = inverse_pairs.shape[2]
+if n_nodes > 8000:
+    train_batch_size = 2  # 超大图用batch=2
+elif n_nodes > 3000:
+    train_batch_size = 4  # 大图用batch=4
+elif n_nodes > 1000:
+    train_batch_size = 8  # 中图用batch=8
+else:
+    train_batch_size = 16  # 小图用batch=16
+
+print(f"节点数: {n_nodes}, 使用 batch_size: {train_batch_size}")
 train_loader = DataLoader(train_set, batch_size=train_batch_size, shuffle=True, drop_last=False)
 sample_number = len(train_set)
 
