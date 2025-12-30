@@ -212,6 +212,7 @@ for epoch in range(100):
         for i in range(x_true.shape[0]):
             x_true_np = x_true[i].cpu().detach().numpy().squeeze()
             x_pred_np = x_pred[i].cpu().detach().numpy().squeeze()
+            y_infected_np = y[i].cpu().detach().numpy().squeeze()
 
             x_pred_binary = x_pred_np.copy()
             x_pred_binary[x_pred_binary > 0.55] = 1
@@ -220,12 +221,15 @@ for epoch in range(100):
             precision_all += precision_score(x_true_np, x_pred_binary, zero_division=0)
             recall_all += recall_score(x_true_np, x_pred_binary, zero_division=0)
             
-            # 计算三个新的指标（基于概率，按真实源点数截断）
+            # 计算三个新的指标（基于概率）
+            # MAP: 在感染节点数量范围内计算
+            # P@K和AED: 在真实源点数范围内计算
             num_sources = int(np.sum(x_true_np))
+            num_infected = int(np.sum(y_infected_np))  # 感染节点数量
             metrics = compute_all_metrics(
                 x_pred_np,
                 x_true_np,
-                map_top_k=num_sources,
+                map_top_k=num_infected,
                 pk_top_k=num_sources,
                 aed_top_k=num_sources,
                 dist_matrix=dist_matrix,
@@ -502,6 +506,7 @@ for test_id, test in enumerate(test_set):
 
             y_true_binary = x[0].squeeze()
             y_pred_prob = x_pred[0].squeeze()
+            y_infected = y_true.cpu().detach().numpy().squeeze()  # 感染节点向量
 
             auc = roc_auc_score(y_true_binary, y_pred_prob)
 
@@ -514,12 +519,15 @@ for test_id, test in enumerate(test_set):
             f1 = f1_score(y_true_binary, x_pred_binary)
             accuracy = accuracy_score(y_true_binary, x_pred_binary)
             
-            # 计算三个新的指标（基于概率，截断长度取真实源点数）
+            # 计算三个新的指标（基于概率）
+            # MAP: 在感染节点数量范围内计算
+            # P@K和AED: 在真实源点数范围内计算
             num_sources = int(np.sum(y_true_binary))
+            num_infected = int(np.sum(y_infected))  # 感染节点数量
             metrics = compute_all_metrics(
                 y_pred_prob,
                 y_true_binary,
-                map_top_k=num_sources,
+                map_top_k=num_infected,
                 pk_top_k=num_sources,
                 aed_top_k=num_sources,
                 dist_matrix=dist_matrix,
