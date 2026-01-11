@@ -90,11 +90,24 @@ dist_matrix = precompute_shortest_paths(adj)
 # ============================================================================
 batch_size = 1
 
-# 划分训练集和测试集
-# 测试集只包含batch_size个样本，其余为训练集
-train_set, test_set = torch.utils.data.random_split(inverse_pairs, 
-                                                    [len(inverse_pairs)-batch_size, 
-                                                     batch_size])
+# 定义数据集比例
+TRAIN_RATIO = 0.6
+VAL_RATIO = 0.2
+TEST_RATIO = 0.2
+
+# 计算划分大小
+total_samples = len(inverse_pairs)
+train_size = int(total_samples * TRAIN_RATIO)
+val_size = int(total_samples * VAL_RATIO)
+test_size = total_samples - train_size - val_size
+
+# 划分训练集、验证集和测试集
+train_set, val_set, test_set = torch.utils.data.random_split(
+    inverse_pairs, 
+    [train_size, val_size, test_size]
+)
+
+print(f"数据集划分 - 训练集: {train_size}, 验证集: {val_size}, 测试集: {test_size}")
 
 
 # ============================================================================
@@ -242,6 +255,47 @@ for epoch in range(100):
           "\tPrecision: {:.4f}".format(precision_all / sample_number),
           "\tRecall: {:.4f}".format(recall_all / sample_number),
          )
+
+
+# ============================================================================
+# 验证集上计算动态阈值
+# ============================================================================
+print("\n计算验证集上的最优阈值...")
+model.eval()
+
+best_f1 = 0
+best_threshold = 0.5
+threshold_candidates = np.arange(0.1, 1.0, 0.05)
+
+with torch.no_grad():
+    for threshold_candidate in threshold_candidates:
+        f1_scores = []
+        
+        for val_sample in val_set:
+            x_val = val_sample[0, :, 0].float().unsqueeze(0).to(device)
+            x_val_true = x_val.cpu().numpy().squeeze()
+            
+            # 使用验证数据通过VAE获取预测
+            x_val_recon, _, _, _ = model(x_val, x_val)
+            x_pred_val = x_val_recon.cpu().numpy().squeeze()
+            
+            # 使用候选阈值进行二值化
+            x_pred_binary = x_pred_val.copy()
+            x_pred_binary[x_pred_binary > threshold_candidate] = 1
+            x_pred_binary[x_pred_binary != 1] = 0
+            
+            # 计算F1分数
+            if np.sum(x_val_true) > 0 or np.sum(x_pred_binary) > 0:
+                f1 = f1_score(x_val_true, x_pred_binary, zero_division=0)
+                f1_scores.append(f1)
+        
+        avg_f1 = np.mean(f1_scores) if f1_scores else 0
+        
+        if avg_f1 > best_f1:
+            best_f1 = avg_f1
+            best_threshold = threshold_candidate
+
+print(f"最优阈值: {best_threshold:.4f} (验证集F1: {best_f1:.4f})\n")
 
 
 # ============================================================================
@@ -494,9 +548,9 @@ for test_id, test in enumerate(test_set):
 
             auc = roc_auc_score(y_true_binary, y_pred_prob)
 
-            # 二值化预测结果
+            # 使用动态阈值进行二值化预测结果
             x_pred_binary = y_pred_prob.copy()
-            x_pred_binary[x_pred_binary > 0.55] = 1
+            x_pred_binary[x_pred_binary > best_threshold] = 1
             x_pred_binary[x_pred_binary != 1] = 0
             precision = precision_score(y_true_binary, x_pred_binary)
             recall = recall_score(y_true_binary, x_pred_binary)

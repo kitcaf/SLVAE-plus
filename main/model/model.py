@@ -495,12 +495,12 @@ class DiffusionPropagate(nn.Module):
         batch_size = preds.shape[0]
         n_nodes = preds.shape[1]
         
-        # 初始化结果张量
-        prop_preds = preds.squeeze(-1)  # [batch_size, n_nodes]
+        # 初始化结果列表（避免inplace修改）
+        prop_preds_list = []
         
         # 对每个样本进行扩散模拟（逐样本处理避免显存溢出）
         for i in range(batch_size):
-            prop_pred = preds[i].squeeze(-1)  # [n_nodes]
+            prop_pred = preds[i].squeeze(-1).clone()  # [n_nodes] - clone避免修改原始数据
             
             # 迭代扩散niter次
             for j in range(self.niter):
@@ -516,7 +516,10 @@ class DiffusionPropagate(nn.Module):
                 # 计算每个节点被感染的概率: 1 - prod(1 - p_edge)
                 prop_pred = 1.0 - torch.prod(P3, dim=1)  # [n_nodes]
             
-            # 更新结果
-            prop_preds[i] = prop_pred
+            # 添加到结果列表
+            prop_preds_list.append(prop_pred.unsqueeze(0))
+        
+        # 拼接所有样本的结果
+        prop_preds = torch.cat(prop_preds_list, dim=0)  # [batch_size, n_nodes]
                 
         return prop_preds
