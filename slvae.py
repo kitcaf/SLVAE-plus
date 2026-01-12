@@ -258,9 +258,9 @@ for epoch in range(100):
 
 
 # ============================================================================
-# 验证集上计算动态阈值
+# 验证集上计算动态阈值（仅在感染区域内计算）
 # ============================================================================
-print("\n计算验证集上的最优阈值...")
+print("\n计算验证集上的最优阈值（仅感染区域）...")
 model.eval()
 
 best_f1 = 0
@@ -273,20 +273,31 @@ with torch.no_grad():
         
         for val_sample in val_set:
             x_val = val_sample[0, :, 0].float().unsqueeze(0).to(device)
+            y_val = val_sample[0, :, 1].float().unsqueeze(0).to(device)  # 感染结果向量
             x_val_true = x_val.cpu().numpy().squeeze()
+            y_val_infected = y_val.cpu().numpy().squeeze()  # 感染区域mask
             
             # 使用验证数据通过VAE获取预测
             x_val_recon, _, _, _ = model(x_val, x_val)
             x_pred_val = x_val_recon.cpu().numpy().squeeze()
             
+            # 获取感染区域的索引
+            infected_mask = y_val_infected > 0
+            if np.sum(infected_mask) == 0:
+                continue  # 跳过没有感染节点的样本
+            
+            # 只在感染区域内进行二值化和评估
+            x_val_true_infected = x_val_true[infected_mask]
+            x_pred_val_infected = x_pred_val[infected_mask]
+            
             # 使用候选阈值进行二值化
-            x_pred_binary = x_pred_val.copy()
+            x_pred_binary = x_pred_val_infected.copy()
             x_pred_binary[x_pred_binary > threshold_candidate] = 1
             x_pred_binary[x_pred_binary != 1] = 0
             
-            # 计算F1分数
-            if np.sum(x_val_true) > 0 or np.sum(x_pred_binary) > 0:
-                f1 = f1_score(x_val_true, x_pred_binary, zero_division=0)
+            # 计算F1分数（仅感染区域）
+            if np.sum(x_val_true_infected) > 0 or np.sum(x_pred_binary) > 0:
+                f1 = f1_score(x_val_true_infected, x_pred_binary, zero_division=0)
                 f1_scores.append(f1)
         
         avg_f1 = np.mean(f1_scores) if f1_scores else 0
@@ -295,7 +306,7 @@ with torch.no_grad():
             best_f1 = avg_f1
             best_threshold = threshold_candidate
 
-print(f"最优阈值: {best_threshold:.4f} (验证集F1: {best_f1:.4f})\n")
+print(f"最优阈值: {best_threshold:.4f} (验证集F1-感染区域: {best_f1:.4f})\n")
 
 
 # ============================================================================
@@ -453,7 +464,7 @@ def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, thre
         
         # 将x_hat限制在[0,1]区间
         with torch.no_grad():
-            x_hat.clamp_(0, 1)
+            x_hat.data.clamp_(0, 1)
           
         initial_x.append(x_hat)
         initial_x_f1.append(f1)
@@ -546,16 +557,24 @@ for test_id, test in enumerate(test_set):
             y_pred_prob = x_pred[0].squeeze()
             y_infected = y_true.cpu().detach().numpy().squeeze()  # 感染节点向量
 
-            auc = roc_auc_score(y_true_binary, y_pred_prob)
+            # 获取感染区域的索引（所有指标仅在感染区域计算）
+            infected_mask = y_infected > 0
+            
+            # 只在感染区域内提取数据
+            y_true_binary_infected = y_true_binary[infected_mask]
+            y_pred_prob_infected = y_pred_prob[infected_mask]
 
-            # 使用动态阈值进行二值化预测结果
-            x_pred_binary = y_pred_prob.copy()
-            x_pred_binary[x_pred_binary > best_threshold] = 1
-            x_pred_binary[x_pred_binary != 1] = 0
-            precision = precision_score(y_true_binary, x_pred_binary)
-            recall = recall_score(y_true_binary, x_pred_binary)
-            f1 = f1_score(y_true_binary, x_pred_binary)
-            accuracy = accuracy_score(y_true_binary, x_pred_binary)
+            # AUC（仅感染区域）
+            auc = roc_auc_score(y_true_binary_infected, y_pred_prob_infected)
+
+            # 使用动态阈值进行二值化预测结果（仅感染区域）
+            x_pred_binary_infected = y_pred_prob_infected.copy()
+            x_pred_binary_infected[x_pred_binary_infected > best_threshold] = 1
+            x_pred_binary_infected[x_pred_binary_infected != 1] = 0
+            precision = precision_score(y_true_binary_infected, x_pred_binary_infected)
+            recall = recall_score(y_true_binary_infected, x_pred_binary_infected)
+            f1 = f1_score(y_true_binary_infected, x_pred_binary_infected)
+            accuracy = accuracy_score(y_true_binary_infected, x_pred_binary_infected)
             
             # 计算三个新的指标（基于概率）
             # MAP: 在感染节点数量范围内计算
@@ -581,7 +600,7 @@ for test_id, test in enumerate(test_set):
 
             # 限制在[0,1]区间
             with torch.no_grad():
-                init_x.clamp_(0, 1)
+                init_x.data.clamp_(0, 1)
                 
             # 打印每个epoch的结果
             print("Test #{} Epoch: {:2d}".format(i+1, epoch+1),
