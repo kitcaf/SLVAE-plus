@@ -81,7 +81,12 @@ with open('data/'+args.dataset+'.SG', 'rb') as f:
 adj, inverse_pairs, prob_matrix = graph['adj'].toarray(), graph['inverse_pairs'], graph['prob'].toarray()
 
 # 预计算最短路径矩阵用于 AED（加速）
-dist_matrix = precompute_shortest_paths(adj)
+# dist_matrix = precompute_shortest_paths(adj)
+# 优化：设置为None，避免启动时对大图进行昂贵的计算
+dist_matrix = None
+
+# 将邻接矩阵转换为 networkx 图对象，以备后续在子图上高效计算
+G = nx.from_numpy_array(adj)
 
 
 
@@ -202,7 +207,7 @@ train_loader = DataLoader(train_set, batch_size=train_batch_size, shuffle=True, 
 sample_number = len(train_set)
 
 # 训练100个epoch
-for epoch in range(100):
+for epoch in range(10):
     re_overall = 0      # 累计重构损失
     kld_overall = 0     # 累计KL散度损失
     total_overall = 0   # 累计总损失
@@ -354,8 +359,8 @@ def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
     计算逆问题的损失函数（带有概率建模）- 向量化版本
     
     参数:
-        y_true: 真实的扩散结果
-        y_hat: 预测的扩散结果
+        y_true: 真实的扩散结果 [batch_size, N]
+        y_hat: 预测的扩散结果 [batch_size, N] 或 [batch_size, 1, N]
         x_hat: 当前推断的种子节点向量
         f_z_all: 从所有潜在变量解码得到的种子节点概率 [num_samples, N]
         BN: 批归一化层
@@ -364,6 +369,10 @@ def loss_inverse(y_true, y_hat, x_hat, f_z_all, BN):
         总损失: forward_loss - 对数似然
         forward_loss: 前向预测损失
     """
+    # 确保 y_hat 和 y_true 形状一致
+    if y_hat.dim() == 3 and y_hat.size(1) == 1:
+        y_hat = y_hat.squeeze(1)  # [batch_size, 1, N] -> [batch_size, N]
+    
     # 前向损失：预测的扩散结果与真实扩散结果的差异
     forward_loss = F.mse_loss(y_hat, y_true)
     
@@ -391,8 +400,8 @@ def loss_inverse_initial(y_true, y_hat, x_hat, f_z):
     计算初始化阶段的逆问题损失（使用平均潜在变量）- 向量化版本
     
     参数:
-        y_true: 真实的扩散结果
-        y_hat: 预测的扩散结果
+        y_true: 真实的扩散结果 [batch_size, N]
+        y_hat: 预测的扩散结果 [batch_size, N] 或 [batch_size, 1, N]
         x_hat: 当前推断的种子节点向量
         f_z: 从平均潜在变量解码得到的种子节点概率 [N]
     
@@ -400,6 +409,10 @@ def loss_inverse_initial(y_true, y_hat, x_hat, f_z):
         总损失: forward_loss - 对数似然
         对数似然
     """
+    # 确保 y_hat 和 y_true 形状一致
+    if y_hat.dim() == 3 and y_hat.size(1) == 1:
+        y_hat = y_hat.squeeze(1)  # [batch_size, 1, N] -> [batch_size, N]
+    
     forward_loss = F.mse_loss(y_hat, y_true)
     
     # 向量化计算伯努利分布的对数似然
@@ -439,6 +452,9 @@ def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, thre
     
     initial_x, initial_x_f1 = [], []
     
+    # 准备真实标签（squeeze掉多余维度）
+    x_true_flat = x[0].squeeze()  # [N]
+    
     for epoch in range(epochs):
         input_optimizer.zero_grad()
             
@@ -450,13 +466,15 @@ def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, thre
             
         # 评估当前推断结果
         x_pred = x_hat.clone().cpu().detach().numpy()
+        x_pred_flat = x_pred[0].squeeze()  # [N]
             
         # 二值化并计算指标
-        x_pred[x_pred > threshold] = 1
-        x_pred[x_pred != 1] = 0
-        precision = precision_score(x[0], x_pred[0])
-        recall = recall_score(x[0], x_pred[0])
-        f1 = f1_score(x[0], x_pred[0])
+        x_pred_binary = x_pred_flat.copy()
+        x_pred_binary[x_pred_binary > threshold] = 1
+        x_pred_binary[x_pred_binary != 1] = 0
+        precision = precision_score(x_true_flat, x_pred_binary, zero_division=0)
+        recall = recall_score(x_true_flat, x_pred_binary, zero_division=0)
+        f1 = f1_score(x_true_flat, x_pred_binary, zero_division=0)
         
         # 反向传播优化x_hat
         loss.backward()
@@ -466,7 +484,8 @@ def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, thre
         with torch.no_grad():
             x_hat.data.clamp_(0, 1)
           
-        initial_x.append(x_hat)
+        # 重要：存储副本而非引用！
+        initial_x.append(x_hat.clone().detach())
         initial_x_f1.append(f1)
         
     return initial_x, initial_x_f1
@@ -476,162 +495,182 @@ def x_hat_initialization(model, x_hat, x_true, x, y_true, f_z_bar, test_id, thre
 # ============================================================================
 # 测试阶段：源定位推理
 # ============================================================================
+import warnings
+warnings.filterwarnings('ignore', category=UserWarning)  # 忽略sklearn警告
+
 x_comparison = {}
+
+# 累计所有测试样本的指标
+precision_all = 0
+recall_all = 0
+f1_all = 0
+auc_all = 0
+map_all = 0
+p_at_k_all = 0
+aed_all = 0
+test_count = 0
+
+# 预先准备训练数据（避免重复计算）
+print(f"\n开始测试，共 {len(test_set)} 个样本...")
+train_x = train_set[:][:, 0, : ,:][:, :, 0].clone().detach().float().to(device)
 
 # 遍历测试集
 for test_id, test in enumerate(test_set):
-    precision_all = 0
-    recall_all = 0
-    f1_all = 0
-    auc_all = 0
-    map_all = 0       # 添加MAP累计
-    p_at_k_all = 0    # 添加P@K累计
-    aed_all = 0       # 添加AED累计
+    print(f"\n--- 测试样本 {test_id + 1}/{len(test_set)} ---")
     
-    # 对测试集中的每个样本进行推理
-    for i in range(test.shape[0]):
-        # 准备训练数据（用于从VAE获取潜在变量分布）
-        train_x = train_set[:][:, 0, : ,:][:, :, 0].clone().detach().float().to(device)
-        train_y = train_set[:][:, 0, : ,:][:, :, 1].clone().detach().float().to(device)
+    # 准备测试数据 (test shape: [1, N, 2])
+    x_true = test[0, :, 0].clone().detach().float().unsqueeze(0).to(device)  # [1, N]
+    x_true = x_true.unsqueeze(-1)  # [1, N, 1]
+    y_true = test[0, :, 1].clone().detach().float().unsqueeze(0).to(device)  # [1, N]
+
+    # 使用训练数据获取潜在变量的分布
+    with torch.no_grad():
+        # 编码训练数据得到潜在变量的均值和方差
+        mean, var = encoder(train_x)
+        # 从分布中采样多个潜在变量
+        z_all = vae_model.reparameterization(mean, var)
+        # 计算平均潜在变量
+        z_bar = torch.mean(z_all, dim=0)
+
+        # 解码所有潜在变量和平均潜在变量
+        f_z_all = decoder(z_all)  # 所有样本的种子节点概率
+        f_z_bar = decoder(z_bar)  # 平均种子节点概率
+
+        # 初始化待优化的种子节点向量（随机初始化）
+        x_hat = torch.sigmoid(torch.randn(f_z_all[:1].shape)).unsqueeze(-1).to(device)
         
-        # 准备测试数据
-        x_true = test[i, :, 0].clone().detach().float().unsqueeze(0).to(device)
-        x_true = x_true.unsqueeze(-1)
-        y_true = test[i, :, 1].clone().detach().float().unsqueeze(0).to(device)
+        # 调试：打印f_z_bar的统计信息
+        print(f"  [调试] f_z_bar 范围: [{f_z_bar.min().item():.6f}, {f_z_bar.max().item():.6f}], 均值: {f_z_bar.mean().item():.6f}")
 
-        # 使用训练数据获取潜在变量的分布
-        with torch.no_grad():
-            # 编码训练数据得到潜在变量的均值和方差
-            mean, var = encoder(train_x)
-            # 从分布中采样多个潜在变量
-            z_all = vae_model.reparameterization(mean, var)
-            # 计算平均潜在变量
-            z_bar = torch.mean(z_all, dim=0)
+    # x_hat设置为可优化参数
+    x_hat.requires_grad = True
+    x = x_true.cpu().detach().numpy()
+    
+    # ====================================================================
+    # 第一阶段：粗略初始化
+    # ====================================================================
+    initial_x, initial_x_prec = x_hat_initialization(forward_model, x_hat, x_true, x, y_true, 
+                                                     f_z_bar, test_id, threshold=0.3, 
+                                                     lr=5e-2, epochs=20)
 
-            # 解码所有潜在变量和平均潜在变量
-            f_z_all = decoder(z_all)  # 所有样本的种子节点概率
-            f_z_bar = decoder(z_bar)  # 平均种子节点概率
+    # 选择F1分数最高的初始化结果
+    best_init_idx = initial_x_prec.index(max(initial_x_prec))
+    print(f"  [调试] 初始化阶段最佳F1: {max(initial_x_prec):.4f} (epoch {best_init_idx + 1})")
+    
+    with torch.no_grad():
+        init_x = initial_x[best_init_idx].clone()
+        # 调试：打印init_x的统计信息
+        print(f"  [调试] init_x 范围: [{init_x.min().item():.6f}, {init_x.max().item():.6f}]")
 
-            # 初始化待优化的种子节点向量（随机初始化）
-            x_hat = torch.sigmoid(torch.randn(f_z_all[:1].shape)).unsqueeze(-1).to(device)
+    # 设置为可优化参数
+    init_x.requires_grad = True
 
-        # x_hat设置为可优化参数
-        x_hat.requires_grad=True
-        x = x_true.cpu().detach().numpy()
+    # ====================================================================
+    # 第二阶段：精细优化（结合所有潜在变量的概率建模）
+    # ====================================================================
+    input_optimizer = Adam([init_x], lr=1e-1)
+    BN = nn.BatchNorm1d(1, affine=False).to(device)
+
+    for epoch in range(5):
+        input_optimizer.zero_grad()
         
-        # ====================================================================
-        # 第一阶段：粗略初始化
-        # ====================================================================
-        print("Getting initialization")
-        initial_x, initial_x_prec = x_hat_initialization(forward_model, x_hat, x_true, x, y_true, 
-                                                         f_z_bar, test_id, threshold=0.3, 
-                                                         lr=5e-2, epochs=20)
+        # 前向传播：预测扩散结果
+        y_hat = forward_model(init_x)
+        
+        # 计算损失（结合前向损失和所有潜在变量的概率）
+        loss, forward_loss = loss_inverse(y_true, y_hat, init_x, f_z_all, BN)
 
-        # 选择F1分数最高的初始化结果
-        with torch.no_grad():
-            init_x = initial_x[initial_x_prec.index(max(initial_x_prec))]
+        # 评估推理结果
+        x_pred = init_x.clone().cpu().detach().numpy()
 
-        # 设置为可优化参数
-        init_x.requires_grad=True
+        y_true_binary = x[0].squeeze()  # 真实源节点标签 [N]
+        y_pred_prob = x_pred[0].squeeze()  # 预测的源节点概率 [N]
+        y_infected = y_true.cpu().detach().numpy().squeeze()  # 感染节点向量 [N]
 
-        # ====================================================================
-        # 第二阶段：精细优化（结合所有潜在变量的概率建模）
-        # ====================================================================
-        input_optimizer = Adam([init_x], lr=1e-1)
-        BN = nn.BatchNorm1d(1, affine=False).to(device)
+        # 获取感染区域的索引（所有指标仅在感染区域计算）
+        infected_mask = y_infected > 0
+        num_infected_nodes = np.sum(infected_mask)
+        
+        # 只在感染区域内提取数据
+        y_true_binary_infected = y_true_binary[infected_mask]
+        y_pred_prob_infected = y_pred_prob[infected_mask]
 
-        print("Inference Starting...")
-        for epoch in range(5):
-            input_optimizer.zero_grad()
-            
-            # 前向传播：预测扩散结果
-            y_hat = forward_model(init_x)
-            
-            # 计算损失（结合前向损失和所有潜在变量的概率）
-            loss, forward_loss = loss_inverse(y_true, y_hat, init_x, f_z_all, BN)
-
-            # 评估推理结果
-            x_pred = init_x.clone().cpu().detach().numpy()
-
-            y_true_binary = x[0].squeeze()
-            y_pred_prob = x_pred[0].squeeze()
-            y_infected = y_true.cpu().detach().numpy().squeeze()  # 感染节点向量
-
-            # 获取感染区域的索引（所有指标仅在感染区域计算）
-            infected_mask = y_infected > 0
-            
-            # 只在感染区域内提取数据
-            y_true_binary_infected = y_true_binary[infected_mask]
-            y_pred_prob_infected = y_pred_prob[infected_mask]
-
-            # AUC（仅感染区域）
+        # AUC（仅感染区域）
+        if len(np.unique(y_true_binary_infected)) > 1:  # 需要至少有正负样本
             auc = roc_auc_score(y_true_binary_infected, y_pred_prob_infected)
+        else:
+            auc = 0.5
 
-            # 使用动态阈值进行二值化预测结果（仅感染区域）
-            x_pred_binary_infected = y_pred_prob_infected.copy()
-            x_pred_binary_infected[x_pred_binary_infected > best_threshold] = 1
-            x_pred_binary_infected[x_pred_binary_infected != 1] = 0
-            precision = precision_score(y_true_binary_infected, x_pred_binary_infected)
-            recall = recall_score(y_true_binary_infected, x_pred_binary_infected)
-            f1 = f1_score(y_true_binary_infected, x_pred_binary_infected)
-            accuracy = accuracy_score(y_true_binary_infected, x_pred_binary_infected)
-            
-            # 计算三个新的指标（基于概率）
-            # MAP: 在感染节点数量范围内计算
-            # P@K和AED: 在真实源点数范围内计算
-            num_sources = int(np.sum(y_true_binary))
-            num_infected = int(np.sum(y_infected))  # 感染节点数量
-            metrics = compute_all_metrics(
-                y_pred_prob,
-                y_true_binary,
-                map_top_k=num_infected,
-                pk_top_k=num_sources,
-                aed_top_k=num_sources,
-                dist_matrix=dist_matrix,
-                adj_matrix=adj
-            )
-            map_score = metrics['MAP']
-            p_at_k = metrics['P@K']
-            aed_score = metrics['AED']
-            
-            # 反向传播优化
-            loss.backward()
-            input_optimizer.step()
-
-            # 限制在[0,1]区间
-            with torch.no_grad():
-                init_x.data.clamp_(0, 1)
-                
-            # 打印每个epoch的结果
-            print("Test #{} Epoch: {:2d}".format(i+1, epoch+1),
-                  "\tTotal Loss: {:.5f}".format(loss.item()), 
-                  "\tx Loss: {:.5f}".format(loss_seed_x(x_true, init_x, loss_type = 'bce').item()),
-                  "\tPrec: {:.5f}".format(precision), 
-                  "\tRec: {:.5f}".format(recall),
-                  "\tF1: {:.5f}".format(f1),
-                  "\tAUC: {:.5f}".format(auc),
-                  "\tACC: {:.5f}".format(accuracy),
-                  "\tMAP: {:.5f}".format(map_score),
-                  "\tP@K: {:.5f}".format(p_at_k),
-                  "\tAED: {:.5f}".format(aed_score),
-                 )
-            
-        # 累计所有测试样本的指标
-        precision_all += precision
-        recall_all += recall
-        f1_all += f1
-        auc_all += auc
-        map_all += map_score
-        p_at_k_all += p_at_k
-        aed_all += aed_score
+        # 使用动态阈值进行二值化预测结果（仅感染区域）
+        x_pred_binary_infected = y_pred_prob_infected.copy()
+        x_pred_binary_infected[x_pred_binary_infected > best_threshold] = 1
+        x_pred_binary_infected[x_pred_binary_infected != 1] = 0
         
-    # 打印测试集的平均结果
-    print("Test finished",
-          "\tTotal Prec: {:.5f}".format(precision_all/test.shape[0]), 
-          "\tTotal Rec: {:.5f}".format(recall_all/test.shape[0]),
-          "\tTotal F1: {:.5f}".format(f1_all/test.shape[0]),
-          "\tTotal AUC: {:.5f}".format(auc_all/test.shape[0]),
-          "\tTotal MAP: {:.5f}".format(map_all/test.shape[0]),
-          "\tTotal P@K: {:.5f}".format(p_at_k_all/test.shape[0]),
-          "\tTotal AED: {:.5f}".format(aed_all/test.shape[0]),
-         )
+        # 计算指标（添加 zero_division 参数避免警告）
+        precision = precision_score(y_true_binary_infected, x_pred_binary_infected, zero_division=0)
+        recall = recall_score(y_true_binary_infected, x_pred_binary_infected, zero_division=0)
+        f1 = f1_score(y_true_binary_infected, x_pred_binary_infected, zero_division=0)
+        accuracy = accuracy_score(y_true_binary_infected, x_pred_binary_infected)
+        
+        # 计算三个新的指标（基于概率）- 只在感染区域内计算
+        num_sources = int(np.sum(y_true_binary_infected))  # 感染区域内的真实源节点数
+        num_infected = int(np.sum(y_infected))
+        
+        # 在感染区域内计算 MAP, P@K, AED
+        # 需要构建感染区域的子图距离矩阵
+        infected_indices = np.where(infected_mask)[0]
+        
+        # 优化：动态计算感染子图的最短路径
+        # 注意：这里只计算感染节点间的距离，相比全图距离是近似值，但在大图上是必要的妥协
+        adj_infected = adj[np.ix_(infected_indices, infected_indices)]
+        dist_matrix_infected = precompute_shortest_paths(adj_infected)
+        
+        metrics = compute_all_metrics(
+            y_pred_prob_infected,       # 只用感染区域的预测概率
+            y_true_binary_infected,     # 只用感染区域的真实标签
+            map_top_k=num_infected,     # 感染区域大小
+            pk_top_k=num_sources,       # 感染区域内的源节点数
+            aed_top_k=num_sources,
+            dist_matrix=dist_matrix_infected,  # 感染区域子图的距离矩阵
+            adj_matrix=None             # 使用预计算的距离矩阵
+        )
+        map_score = metrics['MAP']
+        p_at_k = metrics['P@K']
+        aed_score = metrics['AED']
+        
+        # 反向传播优化
+        loss.backward()
+        input_optimizer.step()
+
+        # 限制在[0,1]区间
+        with torch.no_grad():
+            init_x.data.clamp_(0, 1)
+            
+        # 打印每个epoch的结果
+        if epoch == 0:
+            print(f"  [调试] 感染节点数: {num_infected_nodes}, 真实源节点数: {num_sources}")
+            print(f"  [调试] 预测概率范围: [{y_pred_prob_infected.min():.4f}, {y_pred_prob_infected.max():.4f}]")
+            print(f"  [调试] 使用阈值: {best_threshold:.4f}, 预测为源节点数量: {int(np.sum(x_pred_binary_infected))}")
+        
+        print(f"  Epoch {epoch+1}: Loss={loss.item():.4f}, Prec={precision:.4f}, Rec={recall:.4f}, F1={f1:.4f}, AUC={auc:.4f}")
+        
+    # 累计所有测试样本的指标
+    precision_all += precision
+    recall_all += recall
+    f1_all += f1
+    auc_all += auc
+    map_all += map_score
+    p_at_k_all += p_at_k
+    aed_all += aed_score
+    test_count += 1
+
+# 打印测试集的平均结果
+print("\n" + "=" * 70)
+print("测试完成! 平均结果:")
+print(f"  Precision: {precision_all/test_count:.5f}")
+print(f"  Recall: {recall_all/test_count:.5f}")
+print(f"  F1: {f1_all/test_count:.5f}")
+print(f"  AUC: {auc_all/test_count:.5f}")
+print(f"  MAP: {map_all/test_count:.5f}")
+print(f"  P@K: {p_at_k_all/test_count:.5f}")
+print(f"  AED: {aed_all/test_count:.5f}")

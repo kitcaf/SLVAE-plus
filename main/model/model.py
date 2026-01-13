@@ -71,30 +71,49 @@ class GNNModel(nn.Module):
         前向传播
         
         参数:
-            seed_vec: 种子节点向量 [batch_size, 节点数]
+            seed_vec: 种子节点向量 [batch_size, 节点数] 或 [batch_size, 节点数, 1]
         
         返回:
             res: 预测的扩散结果 [batch_size, 节点数, 1]
         """
+        # 处理不同的输入形状
+        if seed_vec.dim() == 3:
+            # 推理阶段: [batch_size, N, 1] -> [batch_size, N]
+            seed_vec = seed_vec.squeeze(-1)
         
         # 通过扩散概率矩阵构建多步扩散特征
         for i in range(self.input_dim - 1):
             if i == 0:
                 # 第一步: 从种子节点扩散
-                mat = self.prob_matrix.T @ seed_vec.T
+                # seed_vec: [batch_size, N], 转置为 [N, batch_size]
+                seed_vec_t = seed_vec.transpose(0, 1)
+                # prob_matrix.T: [N, N], seed_vec_t: [N, batch_size] -> mat: [N, batch_size]
+                mat = torch.matmul(self.prob_matrix.T, seed_vec_t)
                 # 拼接种子向量和第一步扩散结果
-                attr_mat = torch.cat((seed_vec.T.unsqueeze(0), mat.unsqueeze(0)), 0)
+                attr_mat = torch.stack([seed_vec_t, mat], dim=0)  # [2, N, batch_size]
             else:
                 # 后续步: 继续扩散
-                mat = self.prob_matrix.T @ attr_mat[-1]
+                mat = torch.matmul(self.prob_matrix.T, attr_mat[-1])
                 attr_mat = torch.cat((attr_mat, mat.unsqueeze(0)), 0)
         
         # 通过全连接层预测最终扩散状态
-        layer_inner = self.act_fn(self.fcs[0](self.dropout(attr_mat.T)))
+        # attr_mat shape: [input_dim, N, batch_size]
+        # 转置: [input_dim, N, batch_size] -> [N, batch_size, input_dim]
+        attr_mat_transposed = attr_mat.permute(1, 2, 0)
+        # Reshape: [N, batch_size, input_dim] -> [batch_size*N, input_dim]
+        batch_size = attr_mat.size(2)
+        n_nodes = attr_mat.size(1)
+        attr_mat_flat = attr_mat_transposed.reshape(n_nodes * batch_size, self.input_dim)
+        
+        # 通过全连接层
+        layer_inner = self.act_fn(self.fcs[0](self.dropout(attr_mat_flat)))
         for fc in self.fcs[1:-1]:
             layer_inner = self.act_fn(fc(layer_inner))
         # 输出层使用sigmoid确保输出在[0,1]
-        res = torch.sigmoid(self.fcs[-1](self.dropout(layer_inner)))
+        output = torch.sigmoid(self.fcs[-1](self.dropout(layer_inner)))
+        
+        # Reshape回 [batch_size, N, 1]
+        res = output.reshape(batch_size, n_nodes, -1)
         return res
     
     def loss(self, y, y_hat):

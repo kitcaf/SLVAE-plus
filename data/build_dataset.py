@@ -110,17 +110,25 @@ with open(IDX2U_FILE, 'wb') as f:
 print("\n[步骤2] 构建邻接矩阵...")
 
 n_nodes = len(u2idx)
-adj_matrix = np.zeros((n_nodes, n_nodes), dtype=np.float32)
+# 优化: 直接使用稀疏矩阵构建，避免创建巨大的密集矩阵
+row_ind = []
+col_ind = []
 
 # 构建邻接矩阵 (有向图或无向图)
 for user1, user2 in edges_list:
     idx1, idx2 = u2idx[user1], u2idx[user2]
-    adj_matrix[idx1, idx2] = 1
+    row_ind.append(idx1)
+    col_ind.append(idx2)
     if not DIRECTED_GRAPH:
-        adj_matrix[idx2, idx1] = 1  # 无向图需要对称
+        row_ind.append(idx2)
+        col_ind.append(idx1)
 
-# 转换为稀疏矩阵
-adj_sparse = sp.csr_matrix(adj_matrix)
+# 使用COO格式构建，然后转换为CSR
+data = np.ones(len(row_ind), dtype=np.float32)
+adj_sparse = sp.coo_matrix((data, (row_ind, col_ind)), shape=(n_nodes, n_nodes)).tocsr()
+# 确保值为1 (如果输入有重复边)
+adj_sparse.data[:] = 1
+
 print(f"  - 邻接矩阵形状: {adj_sparse.shape}")
 print(f"  - 非零边数: {adj_sparse.nnz}")
 
@@ -130,9 +138,8 @@ print(f"  - 非零边数: {adj_sparse.nnz}")
 print("\n[步骤3] 构建传播概率矩阵...")
 
 # 基于度数的概率分配策略
-degree = adj_matrix.sum(axis=1)  # 每个节点的度数
+degree = np.array(adj_sparse.sum(axis=1)).flatten()  # 每个节点的度数
 avg_degree = degree.mean()  # 平均度数
-prob_matrix = np.zeros((n_nodes, n_nodes), dtype=np.float32)
 
 print(f"  - 平均度数: {avg_degree:.2f}")
 
@@ -140,21 +147,28 @@ print(f"  - 平均度数: {avg_degree:.2f}")
 import random
 random.seed(RANDOM_SEED)  # 设置随机种子以保证可复现性
 
-for i in range(n_nodes):
-    for j in range(n_nodes):
-        if adj_matrix[i, j] == 1:
-            # 根据节点i的度数判断是高度节点还是低度节点
-            if degree[i] > avg_degree:
-                # 高度节点：从高概率池中随机选择
-                p = random.choice(HIGH_DEGREE_PROBS)
-            else:
-                # 低度节点：从低概率池中随机选择
-                p = random.choice(LOW_DEGREE_PROBS)
-            prob_matrix[i, j] = p
+# 优化: 仅遍历存在的边，避免 O(N^2) 循环
+rows, cols = adj_sparse.nonzero()
+prob_data = []
 
-prob_sparse = sp.csr_matrix(prob_matrix)
+# 注意: nonzero返回的顺序通常是行优先(CSR)，这与原文的双层循环顺序一致
+# 因此随机数生成的序列将保持与原文一致
+for i, j in zip(rows, cols):
+    # 根据节点i的度数判断是高度节点还是低度节点
+    if degree[i] > avg_degree:
+        # 高度节点：从高概率池中随机选择
+        p = random.choice(HIGH_DEGREE_PROBS)
+    else:
+        # 低度节点：从低概率池中随机选择
+        p = random.choice(LOW_DEGREE_PROBS)
+    prob_data.append(p)
+
+prob_sparse = sp.csr_matrix((prob_data, (rows, cols)), shape=(n_nodes, n_nodes))
 print(f"  - 传播概率矩阵形状: {prob_sparse.shape}")
-print(f"  - 概率范围: [{prob_matrix[prob_matrix > 0].min():.4f}, {prob_matrix[prob_matrix > 0].max():.4f}]")
+if prob_sparse.nnz > 0:
+    print(f"  - 概率范围: [{prob_sparse.data.min():.4f}, {prob_sparse.data.max():.4f}]")
+else:
+    print(f"  - 概率范围: [N/A]")
 print(f"  - 高度节点数: {int((degree > avg_degree).sum())}")
 print(f"  - 低度节点数: {int((degree <= avg_degree).sum())}")
 
